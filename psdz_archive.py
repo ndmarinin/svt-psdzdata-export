@@ -135,10 +135,12 @@ def cmd_list(args) -> None:
 
 def cmd_index(args) -> None:
     index = build_archive_index(args.archive)
-    cache = _archive_cache_file(Path(args.archive))
     print(f"Indexed {index.file_count} SWE files: " + ", ".join(f"{k}={v}" for k, v in sorted(index.kind_counts.items())))
-    if cache is not None:
+    cache = _archive_cache_file(Path(args.archive))
+    if cache is not None and cache.is_file():
         print(f"Cache: {cache} ({cache.stat().st_size / 1e6:.1f} MB)")
+    else:
+        print("Cache: not saved (check the log for the reason); without it every run re-reads the archive directory")
 
 
 def cmd_plan(args) -> None:

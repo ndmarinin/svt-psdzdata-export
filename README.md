@@ -62,7 +62,7 @@ flowchart LR
 - In Ist → Soll mode, compares parts by ECU (address + base variant) and `processClass` + ID: **update**, **new**, or **unchanged**
 - In TAL mode, reads every `talLine` and its actions; actions without files (`idBackup`, `fscDeploy`, …) are listed for reference
 - Indexes `psdzdata/swe/{btld,swfl,swfk,cafd,...}` and matches names such as `cafd_00004146.caf.003_037_007`
-- PSdZData as a `.zip` / `.7z` archive: the SWE file list is read without unpacking, and only the matching files are extracted to a temp folder before the export. The zip central directory is pulled with one sequential read and parsed locally (~100 MB of RAM even for a full pack), and the result is cached in the system temp dir — the second run with the same archive does not touch the network at all. `.7z` is read through the installed **7-Zip** program (streaming, low memory, all needed files in one sequential pass — also for solid archives); `py7zr` (`py -3 -m pip install py7zr`) is only the fallback and needs a lot of RAM on huge archives
+- PSdZData as a `.zip` / `.7z` archive: the SWE file list is read without unpacking, and only the matching files are extracted to a temp folder before the export. The zip central directory is pulled with one sequential read and parsed locally (~100 MB of RAM even for a full pack), and the result is cached in `~\.svt_export_cache` — the second run with the same archive does not touch the network at all. `.7z` is read through the installed **7-Zip** program (streaming, low memory, all needed files in one sequential pass — also for solid archives); `py7zr` (`py -3 -m pip install py7zr`) is only the fallback and needs a lot of RAM on huge archives
 - Marks rows as **found**, **missing**, **other version available**, **replaced**, or **incomplete bin/xml**
 - Exports only checked blocks and types and writes `svt_export_manifest.txt`
 
@@ -155,7 +155,7 @@ You can also drop SVT/TAL files onto `SVT-PSdZData-Export.exe` to open them.
 
 ## Archive tool (`psdz_archive.py`)
 
-A standalone console tool for working with big PSdZData archives (`.zip` / `.7z`, 100+ GB on a network share). It reads the file list without unpacking (cached locally after the first run) and pulls only the files you actually need:
+A standalone console tool for working with big PSdZData archives (`.zip` / `.7z`, 100+ GB on a network share). It reads the file list without unpacking (cached in `~\.svt_export_cache` after the first run — deliberately outside `%TEMP%`, which Windows and antivirus wipe) and pulls only the files you actually need:
 
 ```bat
 py -3 psdz_archive.py list "D:\PSdZData_4.70.zip"                 :: counts by kind

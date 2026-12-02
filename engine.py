@@ -950,13 +950,18 @@ class ArchiveReader:
         self.close()
 
 
+def _cache_dir() -> Path:
+    """The user profile, not %TEMP%: Temp is wiped by Windows/antivirus."""
+    return Path.home() / ".svt_export_cache"
+
+
 def _archive_cache_file(archive_path: Path) -> Path | None:
     """Cache file for a given archive, keyed by path + size + mtime."""
     try:
         stat = archive_path.stat()
         key = f"{archive_path.resolve().as_posix()}|{stat.st_size}|{stat.st_mtime_ns}"
         digest = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()
-        return Path(tempfile.gettempdir()) / "svt_export_cache" / f"{digest}.json"
+        return _cache_dir() / f"{digest}.json"
     except OSError:
         return None
 
@@ -970,21 +975,30 @@ def _load_entry_cache(archive_path: Path) -> list | None:
         if data.get("v") == _CACHE_VERSION and isinstance(data.get("entries"), list):
             return data["entries"]
     except (OSError, ValueError):
-        pass
+        logger.warning("Index cache %s is unreadable, it will be rebuilt", cache_file)
     return None
 
 
-def _save_entry_cache(archive_path: Path, entries: list) -> None:
+def _save_entry_cache(archive_path: Path, entries: list) -> bool:
+    """Best effort: the cache must never break a working export."""
     cache_file = _archive_cache_file(archive_path)
     if cache_file is None:
-        return
+        return False
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_file.with_suffix(".tmp")
         tmp.write_text(json.dumps({"v": _CACHE_VERSION, "entries": entries}), encoding="utf-8")
         os.replace(tmp, cache_file)
-    except OSError:
-        pass
+        return True
+    except OSError as exc:
+        logger.warning("Could not save the index cache: %s (continuing without it)", exc)
+        try:
+            tmp = cache_file.with_suffix(".tmp")
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return False
 
 
 def build_archive_index(source: "str | Path | ArchiveReader", progress=None) -> SweIndex:
@@ -994,7 +1008,7 @@ def build_archive_index(source: "str | Path | ArchiveReader", progress=None) -> 
     files under a staging folder after ensure_extracted() runs. Pass an
     already open ArchiveReader to avoid re-reading the archive directory.
     progress(phase, done, total) reports the directory phases ("read" in MB,
-    "parse" in entries). A parsed archive is cached in the system temp dir,
+    "parse" in entries). A parsed archive is cached in the user profile,
     so repeated runs skip the directory read entirely.
     """
     if isinstance(source, ArchiveReader):
@@ -1018,10 +1032,9 @@ def build_archive_index(source: "str | Path | ArchiveReader", progress=None) -> 
                 logger.info("No index cache for this archive, reading it")
                 reader._ensure_directory(progress)
                 entries = [[name, *rec] for name, rec in reader._swe.items()]
-                _save_entry_cache(archive_path, entries)
-                cache_file = _archive_cache_file(archive_path)
-                if cache_file is not None and cache_file.is_file():
-                    logger.info("Index cache saved: %s (%.1f MB)", cache_file, cache_file.stat().st_size / 1e6)
+                if _save_entry_cache(archive_path, entries):
+                    cache_file = _archive_cache_file(archive_path)
+                    logger.info("Index cache saved: %s (%.1f MB)", cache_file, (cache_file.stat().st_size if cache_file else 0) / 1e6)
         candidates: dict[tuple[str, str, str], dict[str, int]] = defaultdict(dict)
         versions: dict[tuple[str, str], set[str]] = defaultdict(set)
         kind_counts: dict[str, int] = defaultdict(int)
