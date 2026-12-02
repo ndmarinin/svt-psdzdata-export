@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -406,6 +407,7 @@ ARCHIVE_SUFFIXES = frozenset({".zip", ".7z"})
 # rejects most central-directory entries before any decoding happens.
 _SWE_SUFFIX_RE = re.compile(rb"\.\d{3}_\d{3}_\d{3}$")
 _CACHE_VERSION = 1
+_CACHE_LAST_ERROR: str | None = None
 
 
 class ArchiveError(RuntimeError):
@@ -950,55 +952,84 @@ class ArchiveReader:
         self.close()
 
 
-def _cache_dir() -> Path:
-    """The user profile, not %TEMP%: Temp is wiped by Windows/antivirus."""
-    return Path.home() / ".svt_export_cache"
+def _cache_dirs() -> list[Path]:
+    """Cache locations in priority order. %TEMP% is deliberately avoided:
+    Windows and antivirus wipe it. The app directory is the fallback for
+    redirected or locked-down user profiles."""
+    dirs = [Path.home() / ".svt_export_cache"]
+    if getattr(sys, "frozen", False):
+        dirs.append(Path(sys.executable).resolve().parent / "svt_export_cache")
+    else:
+        dirs.append(Path(__file__).resolve().parent / "svt_export_cache")
+    return dirs
 
 
-def _archive_cache_file(archive_path: Path) -> Path | None:
-    """Cache file for a given archive, keyed by path + size + mtime."""
+def _cache_file_candidates(archive_path: Path) -> list[Path]:
+    """Cache file names for a given archive (keyed by path + size + mtime),
+    one per cache location."""
     try:
         stat = archive_path.stat()
         key = f"{archive_path.resolve().as_posix()}|{stat.st_size}|{stat.st_mtime_ns}"
         digest = hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()
-        return _cache_dir() / f"{digest}.json"
     except OSError:
-        return None
+        return []
+    name = f"{digest}.json"
+    return [d / name for d in _cache_dirs()]
+
+
+def _archive_cache_file(archive_path: Path) -> Path | None:
+    """The cache file to read (first existing location) or the primary one."""
+    candidates = _cache_file_candidates(archive_path)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def cache_last_error() -> str | None:
+    return _CACHE_LAST_ERROR
 
 
 def _load_entry_cache(archive_path: Path) -> list | None:
-    cache_file = _archive_cache_file(archive_path)
-    if cache_file is None or not cache_file.is_file():
-        return None
-    try:
-        data = json.loads(cache_file.read_text(encoding="utf-8"))
-        if data.get("v") == _CACHE_VERSION and isinstance(data.get("entries"), list):
-            return data["entries"]
-    except (OSError, ValueError):
-        logger.warning("Index cache %s is unreadable, it will be rebuilt", cache_file)
+    for cache_file in _cache_file_candidates(archive_path):
+        if not cache_file.is_file():
+            continue
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if data.get("v") == _CACHE_VERSION and isinstance(data.get("entries"), list):
+                return data["entries"]
+        except (OSError, ValueError):
+            logger.warning("Index cache %s is unreadable, it will be rebuilt", cache_file)
     return None
 
 
 def _save_entry_cache(archive_path: Path, entries: list) -> bool:
-    """Best effort: the cache must never break a working export."""
-    cache_file = _archive_cache_file(archive_path)
-    if cache_file is None:
-        return False
-    try:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"v": _CACHE_VERSION, "entries": entries}), encoding="utf-8")
-        os.replace(tmp, cache_file)
-        return True
-    except OSError as exc:
-        logger.warning("Could not save the index cache: %s (continuing without it)", exc)
+    """Best effort across all cache locations: the cache must never break
+    a working export."""
+    global _CACHE_LAST_ERROR
+    _CACHE_LAST_ERROR = None
+    candidates = _cache_file_candidates(archive_path)
+    errors: list[str] = []
+    for cache_file in candidates:
         try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = cache_file.with_suffix(".tmp")
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        return False
+            tmp.write_text(json.dumps({"v": _CACHE_VERSION, "entries": entries}), encoding="utf-8")
+            os.replace(tmp, cache_file)
+            return True
+        except OSError as exc:
+            errors.append(f"{cache_file}: {exc}")
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except (OSError, NameError):
+                pass
+    if errors:
+        _CACHE_LAST_ERROR = "; ".join(errors)
+        logger.warning("Could not save the index cache: %s (continuing without it)", _CACHE_LAST_ERROR)
+    else:
+        _CACHE_LAST_ERROR = "no cache location available"
+    return False
 
 
 def build_archive_index(source: "str | Path | ArchiveReader", progress=None) -> SweIndex:

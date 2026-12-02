@@ -14,6 +14,7 @@ from engine import (
     _archive_cache_file,
     apply_override,
     build_archive_index,
+    cache_last_error,
     is_archive,
     load_document,
     match_svt,
@@ -140,7 +141,8 @@ def cmd_index(args) -> None:
     if cache is not None and cache.is_file():
         print(f"Cache: {cache} ({cache.stat().st_size / 1e6:.1f} MB)")
     else:
-        print("Cache: not saved (check the log for the reason); without it every run re-reads the archive directory")
+        reason = cache_last_error() or "unknown reason (see the log)"
+        print(f"Cache: not saved\n  reason: {reason}\n  without the cache every run re-reads the archive directory")
 
 
 def cmd_plan(args) -> None:
