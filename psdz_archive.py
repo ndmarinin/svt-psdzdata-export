@@ -86,8 +86,8 @@ def open_reader(archive: str) -> ArchiveReader:
     return ArchiveReader(archive)
 
 
-def matched_document(args):
-    index = build_archive_index(args.archive)
+def matched_document(args, reader=None):
+    index = build_archive_index(reader or args.archive)
     doc = load_document(args.svt)
     matches = match_svt(doc, index)
     if getattr(args, "nearest", False):
@@ -97,6 +97,12 @@ def matched_document(args):
                 if version:
                     apply_override(match, index, version)
     return index, doc, matches
+
+
+def print_transfer_hint(reader, pairs: list[tuple[Path, str]]) -> None:
+    hint = reader.transfer_hint([member for _, member in pairs])
+    if hint:
+        print(f"Network transfer estimate: {hint}")
 
 
 def print_missing(matches, archive: str, istep: str = "") -> int:
@@ -146,33 +152,36 @@ def cmd_index(args) -> None:
 
 
 def cmd_plan(args) -> None:
-    index, doc, matches = matched_document(args)
-    pairs, _ = build_pairs(matches, Path("."), "swe")
-    stats = summarize(matches)
-    print(
-        f"{Path(args.svt).name}: ECU {len(doc.ecus)}, parts {stats['parts']}, "
-        f"found {stats['found']}, files to extract {len(pairs)} "
-        f"(missing {stats['missing']}, other versions {stats['other']})"
-    )
-    for match in matches:
-        if match.found:
-            names = ", ".join(p.name for p in match.files)
-            print(f"  [{match.ecu.title}] {match.part.label} -> {names}")
-    print_missing(matches, args.archive, doc.istep)
+    with open_reader(args.archive) as reader:
+        index, doc, matches = matched_document(args, reader)
+        pairs, _ = build_pairs(matches, Path("."), "swe")
+        stats = summarize(matches)
+        print(
+            f"{Path(args.svt).name}: ECU {len(doc.ecus)}, parts {stats['parts']}, "
+            f"found {stats['found']}, files to extract {len(pairs)} "
+            f"(missing {stats['missing']}, other versions {stats['other']})"
+        )
+        print_transfer_hint(reader, pairs)
+        for match in matches:
+            if match.found:
+                names = ", ".join(p.name for p in match.files)
+                print(f"  [{match.ecu.title}] {match.part.label} -> {names}")
+        print_missing(matches, args.archive, doc.istep)
 
 
 def cmd_extract(args) -> None:
     out = Path(args.out)
-    index, doc, matches = matched_document(args)
-    pairs, _ = build_pairs(matches, out, args.layout)
-    if not pairs:
-        print("Nothing found to extract.")
-        print_missing(matches, args.archive, doc.istep)
-        return
-    out.mkdir(parents=True, exist_ok=True)
     with open_reader(args.archive) as reader:
+        index, doc, matches = matched_document(args, reader)
+        pairs, _ = build_pairs(matches, out, args.layout)
+        if not pairs:
+            print("Nothing found to extract.")
+            print_missing(matches, args.archive, doc.istep)
+            return
+        out.mkdir(parents=True, exist_ok=True)
         todo, skipped = filter_existing(reader, pairs)
         print(f"Files to extract: {len(todo)} (already there: {skipped})")
+        print_transfer_hint(reader, todo)
         errors = reader.extract_members(todo, progress_logger("Extracted"))
         missing = print_missing(matches, args.archive, doc.istep)
         if missing:
@@ -206,6 +215,7 @@ def cmd_extract_swe(args) -> None:
         todo, skipped = filter_existing(reader, list(pairs.items()))
         known = sum(reader.member_size(m) or 0 for _, m in todo)
         print(f"swe subset: {len(pairs)} files, already extracted: {skipped}, to extract: {len(todo)} (~{known / 1e6:.0f} MB)")
+        print_transfer_hint(reader, todo)
         if todo:
             print("This is designed to be interrupted: re-run and it continues where it stopped.")
             errors = reader.extract_members(todo, progress_logger("Extracted"))

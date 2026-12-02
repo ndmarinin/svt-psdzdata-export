@@ -406,7 +406,7 @@ ARCHIVE_SUFFIXES = frozenset({".zip", ".7z"})
 # A SWE file name always ends in ".<ext>.ddd_ddd_ddd"; a cheap bytes check
 # rejects most central-directory entries before any decoding happens.
 _SWE_SUFFIX_RE = re.compile(rb"\.\d{3}_\d{3}_\d{3}$")
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _CACHE_LAST_ERROR: str | None = None
 
 
@@ -434,6 +434,13 @@ def _find_7z_tool() -> str | None:
 
 # " 47% 12 - psdzdata/swe/btld/btld_0000.bin.001_000_000"
 _7Z_PROGRESS_RE = re.compile(r"(\d{1,3})%\s+\S+\s+[-+]\s+(.+)")
+
+
+def _to_int(value: str | None) -> int:
+    try:
+        return int(value or 0)
+    except ValueError:
+        return 0
 
 
 def _scratch_root(jobs: list[tuple[Path, str]]) -> Path:
@@ -468,6 +475,8 @@ class ArchiveReader:
         # name -> (local_offset, comp_size, uncomp_size, method, crc, flags)
         self._swe: dict[str, tuple[int, int, int, int, int, int]] = {}
         self._sizes: dict[str, int] = {}
+        self._packed: dict[str, int] = {}
+        self._blocks: dict[str, int] = {}
         self._ready = False
         self._cd_offset = 0
         self._cd_size = 0
@@ -511,6 +520,9 @@ class ArchiveReader:
         if entries:
             self._names = [item[0] for item in entries]
             self._sizes = {item[0]: (item[1] if len(item) > 1 else 0) for item in entries}
+            if len(entries[0]) >= 4:
+                self._packed = {item[0]: item[2] for item in entries}
+                self._blocks = {item[0]: item[3] for item in entries}
             logger.info("Index cache hit: %d SWE files (archive header not read)", len(self._names))
             return
         if self._7z_tool is not None:
@@ -519,7 +531,26 @@ class ArchiveReader:
         else:
             self._names, self._sizes = self._list_py7zr()
         logger.info("7z header read: %d SWE files", len(self._names))
-        _save_entry_cache(self.path, [[name, self._sizes.get(name, 0)] for name in self._names])
+        _save_entry_cache(
+            self.path,
+            [[name, self._sizes.get(name, 0), self._packed.get(name, 0), self._blocks.get(name, 0)] for name in self._names],
+        )
+
+    def transfer_hint(self, members: "list[str]") -> str | None:
+        """Estimate of what a 7-Zip pass has to decompress for these members."""
+        if not members or not self._blocks:
+            return None
+        blocks: set[int] = set()
+        packed = 0
+        for member in members:
+            block = self._blocks.get(member)
+            if block is not None:
+                blocks.add(block)
+            packed += self._packed.get(member, 0)
+        note = ""
+        if len(blocks) == 1:
+            note = " (one solid block: everything in it is decompressed, this is a lower bound)"
+        return f"{len(blocks)} solid block(s), the files themselves ~{packed / 1e6:.1f} MB compressed{note}"
 
     def _list_py7zr(self) -> tuple[list[str], dict[str, int]]:
         # py7zr.list() is what getnames() is built on; only the header is read.
@@ -789,8 +820,23 @@ class ArchiveReader:
     # ---- 7z via the tool ---------------------------------------------
     def _list_7z_cli(self) -> list[str]:
         names: list[str] = []
-        current: str | None = None
-        size = ""
+        pending: dict[str, str] = {}
+
+        def flush() -> None:
+            path = pending.get("path")
+            if not path:
+                return
+            attrs = pending.get("attrs", "")
+            if attrs.lstrip().startswith("D"):
+                return
+            name = path.replace("\\", "/")
+            if not SWE_NAME_RE.match(name.rsplit("/", 1)[-1]):
+                return
+            names.append(name)
+            self._sizes[name] = _to_int(pending.get("size"))
+            self._packed[name] = _to_int(pending.get("packed"))
+            self._blocks[name] = _to_int(pending.get("block"))
+
         t0 = time.perf_counter()
         try:
             proc = subprocess.Popen(
@@ -802,23 +848,28 @@ class ArchiveReader:
             raise ArchiveError(f"{self._7z_tool}: {exc}") from exc
         for raw in proc.stdout:
             line = raw.decode("utf-8", "replace").strip()
-            if line.startswith("Path = "):
-                current = line[7:].replace("\\", "/")
-                size = ""
-            elif line.startswith("Size = ") and current is not None:
-                size = line[7:].strip()
-            elif line.startswith("Attributes = ") and current is not None:
-                if not line[13:].lstrip().startswith("D") and SWE_NAME_RE.match(current.rsplit("/", 1)[-1]):
-                    names.append(current)
-                    try:
-                        self._sizes[current] = int(size)
-                    except ValueError:
-                        self._sizes[current] = 0
-                current = None
+            if not line:
+                flush()
+                pending = {}
+            elif line.startswith("Path = "):
+                flush()
+                pending = {"path": line[7:]}
+            elif line.startswith("Size = "):
+                pending["size"] = line[7:].strip()
+            elif line.startswith("Packed Size = "):
+                pending["packed"] = line[14:].strip()
+            elif line.startswith("Attributes = "):
+                pending["attrs"] = line[13:]
+            elif line.startswith("Block = "):
+                pending["block"] = line[8:].strip()
+        flush()
         proc.wait()
         if proc.returncode != 0:
             raise ArchiveError(f"{self.path.name}: 7z listing failed with code {proc.returncode}")
         logger.info("7z listing took %.0f s", time.perf_counter() - t0)
+        if self._blocks:
+            unique = len(set(self._blocks.values()))
+            logger.info("Solid blocks holding SWE files: %d", unique)
         return names
 
     def _extract_batch(self, jobs: list[tuple[Path, str]], progress=None) -> list[str]:

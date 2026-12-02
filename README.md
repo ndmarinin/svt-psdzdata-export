@@ -169,8 +169,11 @@ py -3 psdz_archive.py extract-swe "D:\PSdZData_4.70.zip" --out "D:\psdzdata_loca
 Recommended workflow for a huge network archive:
 
 1. `index` once — afterwards the GUI and the tool read the file list from the local cache, not the network
-2. `extract-swe` once — mirrors the whole `swe` subset (a few GB, not the full 100+ GB) to a local folder; resumable: interrupt it any time and re-run, complete files are skipped by size. For solid `.7z` it extracts in one sequential pass
-3. Point the GUI at the output folder as a regular PSdZData folder — from now on no network access at all
+2. Extract **per car** into one accumulating folder: `extract <archive> --svt <car>.xml --out "D:\psdzdata_local" --nearest` for every car you work with. 7-Zip only decompresses the solid blocks containing the needed files — `plan`/`extract` print a transfer estimate first. The folder grows into your local PSdZData over time; existing files are skipped
+3. Optional `extract-swe` mirrors the whole `swe` subset in one pass — on a solid archive that means reading the whole archive once, so only do this when one full pass is acceptable (e.g. overnight)
+4. Point the GUI at the local folder as a regular PSdZData folder — everything already extracted needs no network
+
+`plan` is always safe: it reads nothing but the cached file list and shows exactly what an extraction would pull.
 
 ## MEGA upload
 
