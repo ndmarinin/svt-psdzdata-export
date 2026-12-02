@@ -153,6 +153,25 @@ py -3 app.py --svt "C:\path\svt.xml" --psdz "D:\PSdZData_4.60.zip" --out "D:\exp
 
 You can also drop SVT/TAL files onto `SVT-PSdZData-Export.exe` to open them.
 
+## Archive tool (`psdz_archive.py`)
+
+A standalone console tool for working with big PSdZData archives (`.zip` / `.7z`, 100+ GB on a network share). It reads the file list without unpacking (cached locally after the first run) and pulls only the files you actually need:
+
+```bat
+py -3 psdz_archive.py list "D:\PSdZData_4.70.zip"                 :: counts by kind
+py -3 psdz_archive.py list "D:\PSdZData_4.70.zip" --kind swfl     :: list names
+py -3 psdz_archive.py index "D:\PSdZData_4.70.zip"                :: warm the local cache
+py -3 psdz_archive.py plan "D:\PSdZData_4.70.zip" --svt svt.xml   :: dry run
+py -3 psdz_archive.py extract "D:\PSdZData_4.70.zip" --svt svt.xml --out "D:\export"
+py -3 psdz_archive.py extract-swe "D:\PSdZData_4.70.zip" --out "D:\psdzdata_local"
+```
+
+Recommended workflow for a huge network archive:
+
+1. `index` once — afterwards the GUI and the tool read the file list from the local cache, not the network
+2. `extract-swe` once — mirrors the whole `swe` subset (a few GB, not the full 100+ GB) to a local folder; resumable: interrupt it any time and re-run, complete files are skipped by size. For solid `.7z` it extracts in one sequential pass
+3. Point the GUI at the output folder as a regular PSdZData folder — from now on no network access at all
+
 ## MEGA upload
 
 Uses the official free **MEGAcmd** from MEGA, so no password is stored in this tool:

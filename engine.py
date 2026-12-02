@@ -465,6 +465,7 @@ class ArchiveReader:
         self._names: list[str] = []
         # name -> (local_offset, comp_size, uncomp_size, method, crc, flags)
         self._swe: dict[str, tuple[int, int, int, int, int, int]] = {}
+        self._sizes: dict[str, int] = {}
         self._ready = False
         self._cd_offset = 0
         self._cd_size = 0
@@ -505,11 +506,17 @@ class ArchiveReader:
                     # py7zr.list() is what getnames() is built on; only the
                     # header is read. Keep SWE names only — a full pack has
                     # millions of them.
-                    self._names = [
-                        entry.filename.replace("\\", "/")
-                        for entry in archive.list()
-                        if not entry.is_directory and SWE_NAME_RE.match(entry.filename.rsplit("/", 1)[-1])
-                    ]
+                    for entry in archive.list():
+                        if entry.is_directory:
+                            continue
+                        name = entry.filename.replace("\\", "/")
+                        if not SWE_NAME_RE.match(name.rsplit("/", 1)[-1]):
+                            continue
+                        self._names.append(name)
+                        try:
+                            self._sizes[name] = int(getattr(entry, "uncompressed", 0) or 0)
+                        except (TypeError, ValueError):
+                            self._sizes[name] = 0
             except Exception as exc:
                 raise ArchiveError(f"{self.path.name}: {exc}") from exc
             self._ready = True
@@ -708,6 +715,7 @@ class ArchiveReader:
         return csize, usize, offset
 
     def _extract_zip(self, member: str, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
         entry = self._swe.get(member)
         if entry is None:
             raise ArchiveError(f"{member}: not in archive")
@@ -760,6 +768,7 @@ class ArchiveReader:
     def _list_7z_cli(self) -> list[str]:
         names: list[str] = []
         current: str | None = None
+        size = ""
         t0 = time.perf_counter()
         try:
             proc = subprocess.Popen(
@@ -773,9 +782,16 @@ class ArchiveReader:
             line = raw.decode("utf-8", "replace").strip()
             if line.startswith("Path = "):
                 current = line[7:].replace("\\", "/")
+                size = ""
+            elif line.startswith("Size = ") and current is not None:
+                size = line[7:].strip()
             elif line.startswith("Attributes = ") and current is not None:
                 if not line[13:].lstrip().startswith("D") and SWE_NAME_RE.match(current.rsplit("/", 1)[-1]):
                     names.append(current)
+                    try:
+                        self._sizes[current] = int(size)
+                    except ValueError:
+                        self._sizes[current] = 0
                 current = None
         proc.wait()
         if proc.returncode != 0:
@@ -843,6 +859,58 @@ class ArchiveReader:
             yield from self._swe
             return
         yield from self._names
+
+    def member_size(self, name: str) -> int | None:
+        """Uncompressed size of a member, if known."""
+        if self._fh is not None:
+            entry = self._swe.get(name)
+            return entry[2] if entry else None
+        return self._sizes.get(name)
+
+    def extract_members(self, pairs: "list[tuple[Path, str]]", progress=None) -> list[str]:
+        """Extract (dest, member) pairs. One sequential pass for .7z."""
+        if not pairs:
+            logger.info("Extraction: no files to pull from the archive")
+            return []
+        errors: list[str] = []
+        if self._fh is not None:
+            self._ensure_directory()
+            logger.info("Extracting %d files from the archive…", len(pairs))
+            done = 0
+            for dest, member in pairs:
+                try:
+                    t0 = time.perf_counter()
+                    self._extract_zip(member, dest)
+                    logger.info(
+                        "  [%d/%d] %s (%.1f MB, %.1f s)",
+                        done + 1,
+                        len(pairs),
+                        dest.name,
+                        dest.stat().st_size / 1e6,
+                        time.perf_counter() - t0,
+                    )
+                except (ArchiveError, OSError) as exc:
+                    errors.append(f"{member}: {exc}")
+                    logger.warning("  [%d/%d] FAILED %s: %s", done + 1, len(pairs), member, exc)
+                done += 1
+                if progress:
+                    progress(done, len(pairs), dest.name)
+            logger.info("Extraction done: %d ok, %d errors", len(pairs) - len(errors), len(errors))
+            return errors
+        if self._7z_tool is not None:
+            return self._extract_batch(pairs, progress)
+        logger.info("Extracting %d files with py7zr…", len(pairs))
+        done = 0
+        for dest, member in pairs:
+            try:
+                self.extract(member, dest)
+            except (ArchiveError, OSError) as exc:
+                errors.append(f"{member}: {exc}")
+            done += 1
+            if progress:
+                progress(done, len(pairs), dest.name)
+        logger.info("Extraction done: %d ok, %d errors", len(pairs) - len(errors), len(errors))
+        return errors
 
     def extract(self, member: str, dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1034,31 +1102,7 @@ def _extract_needed(
     if not todo:
         logger.info("Extraction: no files to pull from the archive")
         return []
-    if getattr(reader, "_7z_tool", None):
-        return reader._extract_batch(list(todo.items()), progress)
-    errors: list[str] = []
-    done = 0
-    logger.info("Extracting %d files from the archive…", len(todo))
-    for dest, member in todo.items():
-        try:
-            t0 = time.perf_counter()
-            reader.extract(member, dest)
-            logger.info(
-                "  [%d/%d] %s (%.1f MB, %.1f s)",
-                done + 1,
-                len(todo),
-                dest.name,
-                dest.stat().st_size / 1e6,
-                time.perf_counter() - t0,
-            )
-        except (ArchiveError, OSError) as exc:
-            errors.append(f"{member}: {exc}")
-            logger.warning("  [%d/%d] FAILED %s: %s", done + 1, len(todo), member, exc)
-        done += 1
-        if progress:
-            progress(done, len(todo), dest.name)
-    logger.info("Extraction done: %d ok, %d errors", len(todo) - len(errors), len(errors))
-    return errors
+    return reader.extract_members(list(todo.items()), progress)
 
 
 def build_index(swe_root: str | Path, progress=None) -> SweIndex:
