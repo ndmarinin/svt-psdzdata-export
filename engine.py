@@ -464,7 +464,7 @@ class ArchiveReader:
         self._7z = None
         self._7z_tool: str | None = None
         self._fh = None
-        self._names: list[str] = []
+        self._names: list[str] | None = None
         # name -> (local_offset, comp_size, uncomp_size, method, crc, flags)
         self._swe: dict[str, tuple[int, int, int, int, int, int]] = {}
         self._sizes: dict[str, int] = {}
@@ -487,42 +487,62 @@ class ArchiveReader:
             logger.info("Opening archive (read-only): %s (%.1f GB)", self.path, self.path.stat().st_size / 1e9)
             self._7z_tool = _find_7z_tool()
             if self._7z_tool:
-                # Stream the file list through the 7-Zip tool: a full pack has
-                # millions of entries and py7zr builds a Python object per
-                # entry (gigabytes of RAM), the tool stays flat.
-                logger.info("Listing via the 7-Zip tool: %s", self._7z_tool)
-                self._names = self._list_7z_cli()
-                self._ready = True
-                logger.info("7z header read: %d SWE files", len(self._names))
-                return
-            try:
-                import py7zr
-            except ImportError as exc:
-                raise ArchiveError("7z_requires_py7zr") from exc
-            self._7z = py7zr
-            logger.warning(
-                "The 7-Zip tool was not found, using py7zr — on huge archives it needs a lot of RAM"
-            )
-            try:
-                with py7zr.SevenZipFile(self.path, mode="r") as archive:
-                    # py7zr.list() is what getnames() is built on; only the
-                    # header is read. Keep SWE names only — a full pack has
-                    # millions of them.
-                    for entry in archive.list():
-                        if entry.is_directory:
-                            continue
-                        name = entry.filename.replace("\\", "/")
-                        if not SWE_NAME_RE.match(name.rsplit("/", 1)[-1]):
-                            continue
-                        self._names.append(name)
-                        try:
-                            self._sizes[name] = int(getattr(entry, "uncompressed", 0) or 0)
-                        except (TypeError, ValueError):
-                            self._sizes[name] = 0
-            except Exception as exc:
-                raise ArchiveError(f"{self.path.name}: {exc}") from exc
+                # The file list is read lazily (see _ensure_names): a full
+                # pack has millions of entries and py7zr builds a Python
+                # object per entry (gigabytes of RAM), the tool stays flat.
+                logger.info("Will list via the 7-Zip tool: %s", self._7z_tool)
+            else:
+                try:
+                    import py7zr  # fail fast; the listing itself is lazy
+                except ImportError as exc:
+                    raise ArchiveError("7z_requires_py7zr") from exc
+                self._7z = py7zr
+                logger.warning(
+                    "The 7-Zip tool was not found, using py7zr — on huge archives it needs a lot of RAM"
+                )
             self._ready = True
-            logger.info("7z header read: %d SWE files", len(self._names))
+
+    # ---- 7z ----------------------------------------------------------
+    def _ensure_names(self) -> None:
+        """Read (or load from cache) the SWE member list of a .7z archive."""
+        if self._names is not None:
+            return
+        entries = _load_entry_cache(self.path)
+        if entries:
+            self._names = [item[0] for item in entries]
+            self._sizes = {item[0]: (item[1] if len(item) > 1 else 0) for item in entries}
+            logger.info("Index cache hit: %d SWE files (archive header not read)", len(self._names))
+            return
+        if self._7z_tool is not None:
+            logger.info("Listing via the 7-Zip tool: %s", self._7z_tool)
+            self._names = self._list_7z_cli()
+        else:
+            self._names, self._sizes = self._list_py7zr()
+        logger.info("7z header read: %d SWE files", len(self._names))
+        _save_entry_cache(self.path, [[name, self._sizes.get(name, 0)] for name in self._names])
+
+    def _list_py7zr(self) -> tuple[list[str], dict[str, int]]:
+        # py7zr.list() is what getnames() is built on; only the header is read.
+        names: list[str] = []
+        sizes: dict[str, int] = {}
+        try:
+            with self._7z.SevenZipFile(self.path, mode="r") as archive:
+                for entry in archive.list():
+                    if entry.is_directory:
+                        continue
+                    name = entry.filename.replace("\\", "/")
+                    if not SWE_NAME_RE.match(name.rsplit("/", 1)[-1]):
+                        continue
+                    names.append(name)
+                    try:
+                        sizes[name] = int(getattr(entry, "uncompressed", 0) or 0)
+                    except (TypeError, ValueError):
+                        sizes[name] = 0
+        except ArchiveError:
+            raise
+        except Exception as exc:
+            raise ArchiveError(f"{self.path.name}: {exc}") from exc
+        return names, sizes
 
     # ---- zip ---------------------------------------------------------
     def _locate_zip_directory(self) -> None:
@@ -860,6 +880,7 @@ class ArchiveReader:
             self._ensure_directory()
             yield from self._swe
             return
+        self._ensure_names()
         yield from self._names
 
     def member_size(self, name: str) -> int | None:
@@ -867,6 +888,7 @@ class ArchiveReader:
         if self._fh is not None:
             entry = self._swe.get(name)
             return entry[2] if entry else None
+        self._ensure_names()
         return self._sizes.get(name)
 
     def extract_members(self, pairs: "list[tuple[Path, str]]", progress=None) -> list[str]:
